@@ -20,31 +20,42 @@ jobs:
           name: Build continue config with gated EKS jobs
           command: |
             cp .circleci/continue.yml /tmp/continue.yml
-            # EKS gates (AIT-38). Unset = on. When off, every job that runs on that
-            # cluster's EKS runner (# GATE-START hk-eks / sg-eks blocks), and the ECR image
-            # builds only those jobs use, are removed, so a scaled-down or deleted EKS
-            # cluster cannot leave a pipeline queued. Builds used by both EKS HK and SG
-            # deploys (eks-only blocks) go when both are off. AKS jobs are never gated.
-            # Set ENABLE_HK_EKS_DEPLOY / ENABLE_SG_EKS_DEPLOY in the kubeconfig context to
-            # switch every repo at once.
-            off=0
-            for gate in hk-eks:ENABLE_HK_EKS_DEPLOY sg-eks:ENABLE_SG_EKS_DEPLOY; do
+            # EKS gates (AIT-38). Unset = on. When off, every job for that EKS target is
+            # removed, with the ECR image builds only those jobs use, so a scaled-down or
+            # deleted EKS cluster cannot leave a pipeline queued. AKS jobs are never gated.
+            #   hk-eks   ENABLE_HK_EKS_DEPLOY    jobs on the HK EKS runner
+            #   sg-eks   ENABLE_SG_EKS_DEPLOY    jobs on the SG EKS runner (prod, staging)
+            #   test-eks ENABLE_TEST_EKS_DEPLOY  deploys to EKS test (rushtrail-non-prod-common);
+            #                                    they run on the SG EKS runner, so SG off
+            #                                    turns them off too
+            # Builds shared by several targets (multi-<targets> blocks) go when all of
+            # those targets are off. Set the variables in the kubeconfig context to switch
+            # every repo at once.
+            off=" "
+            for gate in hk-eks:ENABLE_HK_EKS_DEPLOY sg-eks:ENABLE_SG_EKS_DEPLOY test-eks:ENABLE_TEST_EKS_DEPLOY; do
               block="${gate%%:*}"; var="${gate##*:}"; val="${!var:-true}"
+              if [ "$block" = test-eks ] && [ "${off#* sg }" != "$off" ]; then val="false (SG EKS off)"; fi
               case "$val" in
                 true|TRUE|1|yes|on)
                   echo "${block}: ENABLED (${var}=${!var:-unset})"
                   ;;
                 *)
-                  sed -i "/# GATE-START ${block}/,/# GATE-END ${block}/d" /tmp/continue.yml
+                  sed -i "/# GATE-START ${block}\$/,/# GATE-END ${block}\$/d" /tmp/continue.yml
                   echo "${block}: DISABLED (${var}=${val}) - removed from pipeline"
-                  off=$((off+1))
+                  off="${off}${block%-eks} "
                   ;;
               esac
             done
-            if [ "$off" -eq 2 ]; then
-              sed -i "/# GATE-START eks-only/,/# GATE-END eks-only/d" /tmp/continue.yml
-              echo "eks-only: DISABLED (both EKS gates off) - removed from pipeline"
-            fi
+            for block in $(grep -oE '# GATE-START multi-[a-z-]+$' /tmp/continue.yml | awk '{print $3}' | sort -u); do
+              all=1
+              for t in $(echo "${block#multi-}" | tr '-' ' '); do
+                [ "${off#* $t }" != "$off" ] || all=0
+              done
+              if [ "$all" = 1 ]; then
+                sed -i "/# GATE-START ${block}\$/,/# GATE-END ${block}\$/d" /tmp/continue.yml
+                echo "${block}: DISABLED (all of its EKS targets are off) - removed from pipeline"
+              fi
+            done
             # Every job gone (the repo only built and deployed for EKS): continue with a
             # no-op job, because CircleCI rejects a config with no jobs.
             if ! awk '/^workflows:/{w=1;next} w&&/^[^ #]/{w=0} w&&/^ +- /{n++} END{exit !n}' /tmp/continue.yml; then
