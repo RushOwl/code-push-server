@@ -21,10 +21,13 @@ jobs:
           command: |
             cp .circleci/continue.yml /tmp/continue.yml
             # EKS gates (AIT-38). Unset = on. When off, every job that runs on that
-            # cluster's EKS runner (# GATE-START hk-eks / sg-eks blocks) is removed, so a
-            # scaled-down or deleted EKS cluster cannot leave a pipeline queued. AKS jobs
-            # are never gated. Set ENABLE_HK_EKS_DEPLOY / ENABLE_SG_EKS_DEPLOY in the
-            # kubeconfig context to switch every repo at once.
+            # cluster's EKS runner (# GATE-START hk-eks / sg-eks blocks), and the ECR image
+            # builds only those jobs use, are removed, so a scaled-down or deleted EKS
+            # cluster cannot leave a pipeline queued. Builds used by both EKS HK and SG
+            # deploys (eks-only blocks) go when both are off. AKS jobs are never gated.
+            # Set ENABLE_HK_EKS_DEPLOY / ENABLE_SG_EKS_DEPLOY in the kubeconfig context to
+            # switch every repo at once.
+            off=0
             for gate in hk-eks:ENABLE_HK_EKS_DEPLOY sg-eks:ENABLE_SG_EKS_DEPLOY; do
               block="${gate%%:*}"; var="${gate##*:}"; val="${!var:-true}"
               case "$val" in
@@ -34,9 +37,20 @@ jobs:
                 *)
                   sed -i "/# GATE-START ${block}/,/# GATE-END ${block}/d" /tmp/continue.yml
                   echo "${block}: DISABLED (${var}=${val}) - removed from pipeline"
+                  off=$((off+1))
                   ;;
               esac
             done
+            if [ "$off" -eq 2 ]; then
+              sed -i "/# GATE-START eks-only/,/# GATE-END eks-only/d" /tmp/continue.yml
+              echo "eks-only: DISABLED (both EKS gates off) - removed from pipeline"
+            fi
+            # Every job gone (the repo only built and deployed for EKS): continue with a
+            # no-op job, because CircleCI rejects a config with no jobs.
+            if ! awk '/^workflows:/{w=1;next} w&&/^[^ #]/{w=0} w&&/^ +- /{n++} END{exit !n}' /tmp/continue.yml; then
+              printf '%s\n' 'version: 2.1' 'jobs:' '  noop:' '    docker:' '      - image: cimg/base:stable' '    resource_class: small' '    steps:' '      - run: echo "every job in this repo is behind an EKS gate that is off"' 'workflows:' '  gated-off:' '    jobs:' '      - noop' > /tmp/continue.yml
+              echo "no jobs left after the EKS gates - continuing with a no-op job"
+            fi
             echo "===== generated continue config ====="
             cat /tmp/continue.yml
       - continuation/continue:
